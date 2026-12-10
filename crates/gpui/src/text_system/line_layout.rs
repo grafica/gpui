@@ -819,12 +819,18 @@ impl LineLayoutCache {
 
         let state = self.state.borrow();
         if let Some(layout) = state.current_frame.wrapped_lines.get(key) {
+            crate::frame_stats::bump(crate::frame_stats::TEXT_HIT);
             return layout.clone();
         }
         drop(state);
 
         let mut state = self.state.borrow_mut();
         let previous_frame_entry = state.previous_frame.wrapped_lines.remove_entry(key);
+        crate::frame_stats::bump(if previous_frame_entry.is_some() {
+            crate::frame_stats::TEXT_HIT
+        } else {
+            crate::frame_stats::TEXT_MISS
+        });
         if let Some((key, layout)) = previous_frame_entry {
             state
                 .current_frame

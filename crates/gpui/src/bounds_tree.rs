@@ -759,6 +759,7 @@ impl BoundsTree {
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
+        crate::frame_stats::bump(crate::frame_stats::BT_INSERTS);
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
         let max_intersecting = self.find_max_key(&new_bounds);
         let ordering = match &max_intersecting {
@@ -836,6 +837,8 @@ impl BoundsTree {
         }
         let global_max_key = *global_max_key;
 
+        // Slow path: search the tiers.
+        crate::frame_stats::bump(crate::frame_stats::BT_SLOW);
         let mut best = SearchResult {
             key: Key::MIN,
             location: None,

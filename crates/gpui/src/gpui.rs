@@ -35,6 +35,7 @@ mod color;
 mod element;
 mod elements;
 mod executor;
+pub mod frame_stats;
 mod geometry;
 mod gestures;
 mod global;
