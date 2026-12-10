@@ -1,12 +1,12 @@
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
+#[cfg(test)]
+use gpui::LineSegment;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
     ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
-#[cfg(test)]
-use gpui::LineSegment;
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
@@ -25,11 +25,11 @@ use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLFence,
+    MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLRenderStages, MTLResourceOptions, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -118,6 +118,27 @@ impl InstanceBufferPool {
         }
     }
 }
+
+/// Where in a frame's command buffer [`MetalRenderer::draw_with_frame_hook`] calls its hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramePass {
+    /// Before gpui's first render encoder. Work encoded here is unordered against the draw
+    /// (it may overlap it) unless the hook returns a fence; see [`FrameHookFn`].
+    BeforeRender,
+    /// After gpui's last render pass, before present and commit: work runs behind the draw.
+    AfterRender,
+}
+
+/// The hook [`MetalRenderer::draw_with_frame_hook`] calls. A fence returned from
+/// [`FramePass::BeforeRender`] orders the hook's work ahead of the draw: the frame's first
+/// render encoder (the clear pass on the drawable) waits for it before its vertex stage, so
+/// the hook's encoder must update it. What `AfterRender` returns is ignored.
+pub type FrameHookFn<'a> = dyn FnMut(
+        FramePass,
+        &ProtocolObject<dyn MTLDevice>,
+        &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Option<Retained<ProtocolObject<dyn MTLFence>>>
+    + 'a;
 
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -472,6 +493,17 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.draw_with_frame_hook(scene, &mut |_, _, _| None);
+    }
+
+    /// [`Self::draw`], calling `hook` twice with the frame's command buffer so a caller can
+    /// encode more work (a compute pass) into it: [`FramePass::BeforeRender`] right after
+    /// the buffer is created, before gpui's first render encoder (the scene's instances are
+    /// already written), and [`FramePass::AfterRender`] after every render pass is encoded,
+    /// immediately before the buffer is presented and committed. `hook` must not commit
+    /// the buffer. If the scene fails to encode, the frame is dropped after `BeforeRender`
+    /// without `AfterRender`; with no drawable, neither is called.
+    pub fn draw_with_frame_hook(&mut self, scene: &Scene, hook: &mut FrameHookFn<'_>) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -503,13 +535,34 @@ impl MetalRenderer {
             (texture.height() as i32).into(),
         );
 
-        let command_buffer = match self.render_frame(scene, &drawable.texture(), viewport_size) {
-            Ok(command_buffer) => command_buffer,
-            Err(error) => {
-                log::error!("failed to render: {error:#}");
-                return;
+        let command_buffer =
+            match self.render_frame(scene, &drawable.texture(), viewport_size, hook) {
+                Ok(command_buffer) => command_buffer,
+                Err(error) => {
+                    log::error!("failed to render: {error:#}");
+                    return;
+                }
+            };
+
+        hook(FramePass::AfterRender, &self.device, &command_buffer);
+
+        // The drawable's `presentedTime` (host seconds; 0 when it was never shown) to the
+        // registered handler (`set_presented_handler`), with the host time of this commit.
+        if let Some(handler) = PRESENTED_HANDLER.lock().clone() {
+            let commit_s = presented_host_seconds();
+            let block = RcBlock::new(
+                move |drawable: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: Metal hands its handler the presented drawable, alive for the call.
+                    let presented = unsafe { drawable.as_ref() }.presentedTime();
+                    handler(commit_s, presented);
+                },
+            );
+            // SAFETY: the drawable is not yet presented, so a handler may still be added;
+            // Metal copies the block.
+            unsafe {
+                drawable.addPresentedHandler(RcBlock::as_ptr(&block));
             }
-        };
+        }
 
         if self.presents_with_transaction {
             command_buffer.commit();
@@ -526,6 +579,7 @@ impl MetalRenderer {
         scene: &Scene,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
+        hook: &mut FrameHookFn<'_>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let mut writer = InstanceBufferWriter::new(
             &self.device,
@@ -551,6 +605,7 @@ impl MetalRenderer {
             texture,
             viewport_size,
             &mut surface_textures,
+            hook,
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
@@ -645,7 +700,8 @@ impl MetalRenderer {
             .newTextureWithDescriptor(&texture_descriptor)
             .context("allocating offscreen render target")?;
 
-        let command_buffer = self.render_frame(scene, &target_texture, size)?;
+        let command_buffer =
+            self.render_frame(scene, &target_texture, size, &mut |_, _, _| None)?;
 
         // Managed textures require an explicit blit synchronize before the CPU
         // can read back the rendered data. Without this, get_bytes returns
@@ -707,7 +763,8 @@ impl MetalRenderer {
                 .clone()
                 .context("retrieving headless render target")?;
 
-            let command_buffer = self.render_frame(scene, &target_texture, size)?;
+            let command_buffer =
+                self.render_frame(scene, &target_texture, size, &mut |_, _, _| None)?;
 
             // Commit without waiting, mirroring presentation to a real window where
             // the CPU doesn't block on the GPU.
@@ -723,11 +780,13 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+        hook: &mut FrameHookFn<'_>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue
             .commandBuffer()
             .context("creating command buffer")?;
+        let before_render_fence = hook(FramePass::BeforeRender, &self.device, &command_buffer);
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
 
@@ -743,6 +802,9 @@ impl MetalRenderer {
                 alpha,
             },
         )?;
+        if let Some(fence) = &before_render_fence {
+            command_encoder.waitForFence_beforeStages(fence, MTLRenderStages::Vertex);
+        }
         let depth_scale = quad_depth_scale(scene.quads.len());
         // SAFETY: Metal copies both values, which match every vertex shader's
         // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
@@ -1798,6 +1860,38 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
     }
 }
 
+/// What [`set_presented_handler`] registers: called with the host time (seconds,
+/// `mach_absolute_time`) a frame was committed at and the drawable's `presentedTime` (the
+/// same clock; 0 when the frame was never shown), on a Metal thread.
+pub type PresentedHandler = Arc<dyn Fn(f64, f64) + Send + Sync>;
+static PRESENTED_HANDLER: Mutex<Option<PresentedHandler>> = Mutex::new(None);
+
+/// Registers (`Some`) or removes (`None`) the handler every layer-backed renderer's frames
+/// report their presentation to: the measure of commit-to-glass time.
+pub fn set_presented_handler(handler: Option<PresentedHandler>) {
+    *PRESENTED_HANDLER.lock() = handler;
+}
+
+fn presented_host_seconds() -> f64 {
+    #[repr(C)]
+    struct Tb {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+        fn mach_timebase_info(info: *mut Tb) -> i32;
+    }
+    let mut tb = Tb { numer: 0, denom: 0 };
+    // SAFETY: plain mach calls on a valid out-parameter.
+    let (t, ok) = unsafe { (mach_absolute_time(), mach_timebase_info(&mut tb)) };
+    if ok == 0 && tb.denom != 0 {
+        t as f64 * tb.numer as f64 / tb.denom as f64 * 1e-9
+    } else {
+        t as f64 * 1e-9
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1938,6 +2032,7 @@ mod tests {
                 &scene,
                 &target_texture,
                 size(DevicePixels(16), DevicePixels(16)),
+                &mut |_, _, _| None,
             )
             .unwrap();
         if !uses_shared_storage {
@@ -2038,34 +2133,73 @@ mod tests {
 
         // (a) The unit transform: the boundary at column 16.
         let img = render([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], bounds);
-        assert!(bright(&img, 4, 16) && bright(&img, 14, 16), "unit: the left half is bright");
-        assert!(dark(&img, 18, 16) && dark(&img, 28, 16), "unit: the right half is dark");
+        assert!(
+            bright(&img, 4, 16) && bright(&img, 14, 16),
+            "unit: the left half is bright"
+        );
+        assert!(
+            dark(&img, 18, 16) && dark(&img, 28, 16),
+            "unit: the right half is dark"
+        );
 
         // (b) Shifted 8 px right: the boundary at column 24, the uncovered left strip not bright.
         let img = render([[1.0, 0.0, 8.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], bounds);
-        assert!(bright(&img, 12, 16) && bright(&img, 22, 16), "shift: bright up to column 24");
-        assert!(dark(&img, 26, 16) && dark(&img, 30, 16), "shift: dark past it");
-        assert!(!bright(&img, 4, 16), "shift: the strip the quad left is not the bright half");
+        assert!(
+            bright(&img, 12, 16) && bright(&img, 22, 16),
+            "shift: bright up to column 24"
+        );
+        assert!(
+            dark(&img, 26, 16) && dark(&img, 30, 16),
+            "shift: dark past it"
+        );
+        assert!(
+            !bright(&img, 4, 16),
+            "shift: the strip the quad left is not the bright half"
+        );
 
         // (c) A quarter turn about (16, 16): (x, y) -> (16 - (y - 16), 16 + (x - 16)): the bright
         // left half becomes the top half.
-        let img = render([[0.0, -1.0, 32.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], bounds);
-        assert!(bright(&img, 16, 4) && bright(&img, 8, 12), "turn: the top half is bright");
-        assert!(dark(&img, 16, 28) && dark(&img, 24, 20), "turn: the bottom half is dark");
+        let img = render(
+            [[0.0, -1.0, 32.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            bounds,
+        );
+        assert!(
+            bright(&img, 16, 4) && bright(&img, 8, 12),
+            "turn: the top half is bright"
+        );
+        assert!(
+            dark(&img, 16, 28) && dark(&img, 24, 20),
+            "turn: the bottom half is dark"
+        );
 
         // (d) Perspective: w = 1 + x / 64, a point (x, y) shown at (x, y) / w: the boundary
         // (x = 16) at 12.8, the quad's right edge (x = 32) at 21.3 and shortened to 21.3 tall,
         // its bottom edge running from (0, 32) to (21.3, 21.3). The texture follows the divide
         // (the bright half ends at 12.8 on every row inside the quad), and the quad's shape is
         // the trapezoid: inside at (20, 20) and (2, 30), outside at (20, 23) and (26, 10).
-        let img = render([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0 / 64.0, 0.0, 1.0]], bounds);
+        let img = render(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0 / 64.0, 0.0, 1.0]],
+            bounds,
+        );
         for y in [2u32, 10, 16] {
-            assert!(bright(&img, 6, y) && bright(&img, 11, y), "perspective: bright up to 12.8, row {y}");
-            assert!(dark(&img, 14, y) && dark(&img, 19, y), "perspective: dark from 12.8 to 21.3, row {y}");
+            assert!(
+                bright(&img, 6, y) && bright(&img, 11, y),
+                "perspective: bright up to 12.8, row {y}"
+            );
+            assert!(
+                dark(&img, 14, y) && dark(&img, 19, y),
+                "perspective: dark from 12.8 to 21.3, row {y}"
+            );
         }
         let gone = |x: u32, y: u32| img.get_pixel(x, y).0[0] < 8;
-        assert!(dark(&img, 20, 20) && bright(&img, 2, 30), "perspective: inside the trapezoid");
-        assert!(gone(20, 23) && gone(26, 10) && gone(10, 31), "perspective: outside it");
+        assert!(
+            dark(&img, 20, 20) && bright(&img, 2, 30),
+            "perspective: inside the trapezoid"
+        );
+        assert!(
+            gone(20, 23) && gone(26, 10) && gone(10, 31),
+            "perspective: outside it"
+        );
     }
 
     /// `LineSegment`s drawn in the frame's own pass, read back from a headless render: a
@@ -2082,7 +2216,12 @@ mod tests {
             origin: Point::default(),
             size: size(ScaledPixels(64.0), ScaledPixels(64.0)),
         };
-        let red = gpui::Hsla { h: 0.0, s: 1.0, l: 0.5, a: 1.0 };
+        let red = gpui::Hsla {
+            h: 0.0,
+            s: 1.0,
+            l: 0.5,
+            a: 1.0,
+        };
         let line = |a: (f32, f32), b: (f32, f32), half_width: f32, mask: Bounds<ScaledPixels>| {
             let grow = half_width + 1.0;
             let (x0, y0) = (a.0.min(b.0) - grow, a.1.min(b.1) - grow);
@@ -2127,21 +2266,33 @@ mod tests {
         let off = |x: u32, y: u32| r(x, y) < 8;
 
         // Horizontal, rows 19 and 20 (y 19..21), x 7..57 with the square ends.
-        assert!(on(32, 19) && on(32, 20) && on(8, 20) && on(55, 20), "horizontal: covered");
+        assert!(
+            on(32, 19) && on(32, 20) && on(8, 20) && on(55, 20),
+            "horizontal: covered"
+        );
         assert!(off(32, 17) && off(32, 22), "horizontal: not beside it");
-        assert!(off(5, 20) && off(58, 20), "horizontal: not past its square ends");
+        assert!(
+            off(5, 20) && off(58, 20),
+            "horizontal: not past its square ends"
+        );
 
         // 45 degrees, y = x + 20.
         assert!(on(25, 45) && on(35, 55), "diagonal: its centre line");
         assert!(off(31, 40) && off(20, 50), "diagonal: 7.8 px off it");
 
         // Cut by a content mask at x = 30.
-        assert!(on(20, 10) && off(40, 10), "masked: drawn left of x = 30 only");
+        assert!(
+            on(20, 10) && off(40, 10),
+            "masked: drawn left of x = 30 only"
+        );
 
         // A half-pixel-wide line on the boundary between rows 43 and 44: each row a quarter.
         for y in [43u32, 44] {
             let v = r(32, y);
-            assert!((30..=120).contains(&v), "thin line: row {y} partial coverage, red {v}");
+            assert!(
+                (30..=120).contains(&v),
+                "thin line: row {y} partial coverage, red {v}"
+            );
         }
         assert!(off(32, 42) && off(32, 45), "thin line: nothing past it");
     }

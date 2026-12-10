@@ -265,9 +265,7 @@ impl Scene {
             Primitive::Underline(underline) => {
                 self.underlines.push(Underline { order, ..underline })
             }
-            Primitive::LineSegment(line) => {
-                self.line_segments.push(LineSegment { order, ..line })
-            }
+            Primitive::LineSegment(line) => self.line_segments.push(LineSegment { order, ..line }),
             Primitive::MonochromeSprite(sprite) => self
                 .monochrome_sprites
                 .push(MonochromeSprite { order, ..sprite }),
