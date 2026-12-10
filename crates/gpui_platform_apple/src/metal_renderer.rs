@@ -17,7 +17,7 @@ use objc2_core_video::{
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
-use objc2_foundation::{NSRange, NSString};
+use objc2_foundation::{NSObjectProtocol, NSRange, NSString};
 #[cfg(any(test, feature = "bench-support"))]
 use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
@@ -543,7 +543,10 @@ impl MetalRenderer {
 
         // The drawable's `presentedTime` (host seconds; 0 when it was never shown) to the
         // registered handler (`set_presented_handler`), with the host time of this commit.
-        if let Some(handler) = PRESENTED_HANDLER.lock().clone() {
+        // The simulator's drawable has no `addPresentedHandler:`.
+        if let Some(handler) = PRESENTED_HANDLER.lock().clone()
+            && drawable.respondsToSelector(objc2::sel!(addPresentedHandler:))
+        {
             let commit_s = presented_host_seconds();
             let block = RcBlock::new(
                 move |drawable: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
