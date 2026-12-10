@@ -80,6 +80,18 @@ impl WindowReference {
     }
 }
 
+/// Offers every window a frame now instead of at the next display-link tick: a window gpui
+/// has marked dirty is drawn at once (a clean one does nothing). For an app whose content
+/// changes on its own clock (a camera), so a change is not left waiting up to a refresh
+/// interval for the tick. Main thread only, and never from inside a gpui update or draw.
+pub fn draw_now() {
+    if let Some(platform) = super::application::current_platform() {
+        platform
+            .application
+            .with_windows(IosWindowState::request_frame);
+    }
+}
+
 define_class!(
     #[unsafe(super = UIViewController)]
     #[thread_kind = MainThreadOnly]
@@ -1004,7 +1016,9 @@ impl PlatformWindow for IosWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.renderer.lock().draw(scene);
+        self.renderer
+            .lock()
+            .draw_with_frame_hook(scene, &mut super::frame_hook::run_frame_hook);
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
