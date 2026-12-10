@@ -277,6 +277,14 @@ impl Scene {
 
     #[inline]
     fn push_primitive(&mut self, primitive: &Primitive, order: DrawOrder) {
+        crate::frame_stats::bump_primitive(match primitive {
+            Primitive::Quad(_) => "Quad",
+            Primitive::Surface(_) => "Surface",
+            Primitive::MonochromeSprite(_) => "MonochromeSprite",
+            Primitive::PolychromeSprite(_) => "PolychromeSprite",
+            Primitive::Path(_) => "Path",
+            _ => "Other",
+        });
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),

@@ -825,6 +825,7 @@ impl MetalRenderer {
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
+            gpui::frame_stats::bump(gpui::frame_stats::BATCHES);
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -1399,6 +1400,7 @@ fn new_command_encoder_for_texture(
     viewport_size: Size<DevicePixels>,
     clear_color: MTLClearColor,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+    gpui::frame_stats::bump(gpui::frame_stats::ENCODERS);
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
     let color_attachment = unsafe {

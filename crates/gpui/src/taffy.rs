@@ -313,6 +313,7 @@ impl TaffyLayoutEngine {
         scale_factor: f32,
         children: &[LayoutId],
     ) -> NodeId {
+        let _t_request = crate::frame_stats::Timer::start(crate::frame_stats::T_REQUEST);
         // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
         let children = LayoutId::to_taffy_slice(children);
         let taffy = &mut self.taffy;
@@ -461,6 +462,8 @@ impl TaffyLayoutEngine {
         window: &mut Window,
         cx: &mut App,
     ) {
+        crate::frame_stats::bump(crate::frame_stats::COMPUTES);
+        let _t_layout = crate::frame_stats::Timer::start(crate::frame_stats::T_LAYOUT);
         // Leaving this here until we have a better instrumentation approach.
         // println!("Laying out {} children", self.count_all_children(id)?);
         // println!("Max layout depth: {}", self.max_depth(0, id)?);
@@ -549,13 +552,18 @@ impl TaffyLayoutEngine {
                             );
 
                             let final_layout = input.run_mode == taffy::RunMode::PerformLayout;
-                            let measured_size = node_context.measure(
-                                known_dimensions,
-                                available_space,
-                                final_layout,
-                                window,
-                                cx,
-                            );
+                            let measured_size = {
+                                crate::frame_stats::bump(crate::frame_stats::MEASURES);
+                                let _t_measure =
+                                    crate::frame_stats::Timer::start(crate::frame_stats::T_MEASURE);
+                                node_context.measure(
+                                    known_dimensions,
+                                    available_space,
+                                    final_layout,
+                                    window,
+                                    cx,
+                                )
+                            };
                             snap_measured_size_to_device_pixels(measured_size, scale_factor).into()
                         },
                     )
