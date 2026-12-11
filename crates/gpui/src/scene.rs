@@ -578,10 +578,13 @@ impl PrimitiveKind {
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
+            // A line has no atlas texture: lines that share an order keep paint order, as
+            // underlines do.
             kind @ (Self::Shadow
             | Self::Quad
             | Self::Path
             | Self::Underline
+            | Self::LineSegment
             | Self::Surface
             | Self::NativeView) => kind,
         }
@@ -658,6 +661,7 @@ impl Primitive {
             | Primitive::Quad(_)
             | Primitive::Path(_)
             | Primitive::Underline(_)
+            | Primitive::LineSegment(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
